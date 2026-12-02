@@ -454,3 +454,5 @@ timestamp,date,ip,method,path,flagged,reason
 1795551322,2026-11-24 12:15:22,127.0.0.1,POST,/test,2,AI Generated
 1795551443,2026-11-24 12:17:23,127.0.0.1,POST,/test,2,AI Generated
 1795552394,2026-11-24 12:33:14,127.0.0.1,POST,/test,3,AI Generated
+1796255369,2026-12-02 15:49:29,127.0.0.1,POST,/test,3,AI Generated
+1796255415,2026-12-02 15:50:15,127.0.0.1,POST,/test,0,Human Written

@@ -73,10 +73,6 @@ static pthread_mutex_t blacklistMutex = PTHREAD_MUTEX_INITIALIZER;
 // need to lock threads to prevent overriding for adding special endpoints
 static pthread_mutex_t specialEndpointMutex = PTHREAD_MUTEX_INITIALIZER;
 
-// need to lock threads to prevent overriding for adding ai detection endpoints
-static pthread_mutex_t contentEndpointMutex = PTHREAD_MUTEX_INITIALIZER;
-
-
 /*
  * Information passed from the main accept loop to a client thread.
  *
@@ -112,7 +108,7 @@ struct event {
  * history_size = the size of the history list
  * violations = how many violations a client has
  * last_special =  a client's last access to a special endpoint
- * next_sequence = I do not remember why we need this tbh ***
+ * next_sequence = Request number assigned to a client. An event gets a unique sequence number so an instance of rapid requests is counted only once.
  */
 struct client_info {
     int used;
@@ -126,7 +122,7 @@ struct client_info {
 };
 
 /*
- * List of clients *** does this need to be a struct?
+ * Table with a client_info record for each IP address received.
  */
 static struct client_info clients[MAX_CLIENTS];
 
@@ -180,7 +176,7 @@ static struct client_info *getClient(const char *ip) {
  */
 static int isSpecialEndpoint(const char *path) {
     char line[512];
-    // I actually don't think we need a lock here since it's just reading  ***
+    // lock that protects the specialEndpoints file so that there's no reading and writing at the same time
     pthread_mutex_lock(&specialEndpointMutex);
     FILE *file = fopen("specialEndpoints.csv", "r");
 
@@ -232,7 +228,7 @@ static int addSpecialEndpoint(char *endpoint) {
         return 1;
     }
 
-    // add a client with IP address, reason, expiration time(0 is permanent)
+    // add the endpoint to the file
     if (fprintf(file, "%s\n", endpoint) < 0) {
         fclose(file);
         pthread_mutex_unlock(&specialEndpointMutex);
@@ -302,13 +298,13 @@ static size_t countRapidAccess(const struct client_info *client, time_t now, int
  * @return 0 on success, or -1 if the connection fails.
  */
 static int sendall(int fd, const void *data, size_t len) {
-    const char *bytes = (const char *)data;
-    ssize_t sent = 0;
+    const char *bytes = data;
+    size_t sent = 0;
     // https://man7.org/linux/man-pages/man2/send.2.html
     while (sent < len) {
         ssize_t n = send(fd, bytes + sent, len - sent, 0);
         if (n < 0 || n == 0) return -1;
-        sent += n;
+        sent += (size_t)n;
     }
     return 0;
 }
@@ -325,7 +321,7 @@ static int sendall(int fd, const void *data, size_t len) {
  */
 static const char *mimeType(const char* path) {
     const char *exten = strrchr(path, '.'); // Files have an extension to determine their MIME type.
-    if (exten == NULL) return "text/html"; // placeholder
+    if (exten == NULL) return "text/html"; // placeholder if the type is unknown
     if (strcmp(exten, ".html") == 0) return "text/html";
     if (strcmp(exten, ".txt") == 0) return "text/plain";
     if (strcmp(exten, ".css") == 0) return "text/css";
@@ -335,7 +331,7 @@ static const char *mimeType(const char* path) {
     if (strcmp(exten, ".png") == 0) return "image/png";
     if (strcmp(exten, ".ico") == 0) return "image/x-icon";
 
-    return "text/plain"; // maybe placeholder
+    return "text/plain"; // placeholder
 }
 
 /**
@@ -385,7 +381,7 @@ static int buildResponse(int fd, int status, size_t contentLength, const char *c
         "Content-Type: %s\r\n"
         "Connection: %s\r\n"
         "\r\n", status, statusCode(status), contentLength, contentType, connection);
-    if (len < 0 || len >= sizeof(buf)) {
+    if (len < 0 || (size_t)len >= sizeof(buf)) {
         return -1;
     }
     return sendall(fd, buf, (size_t)len);
@@ -415,10 +411,10 @@ static long getContentLength(const char *request) {
         value++;
     }
 
-    // since value was a string, we need to convert to a long to compare with end that we never initialized??? ***
+    // Convert the content-length value from a string to a long integer. strtol stores the frist character it couldn't convert in end.
     long length = strtol(value, &end, 10);
 
-    // error check, the length shouldn't be less than 0, greater than the entire packet, or at the end(that's not how packets work)
+    // error check, the length shouldn't be less than 0, greater than the entire packet, or
     if (value == end || errno == ERANGE || length < 0 || length > MAX_BODY) {
         return -1;
     }
@@ -456,7 +452,7 @@ static int getPayload(const char *request, size_t requestLength, const char **bo
         return -1;
     }
 
-    // make sure that the complete body is in the request by checking bytes before the body + bytes in the body > thrn the request
+    // make sure that the complete body is in the request by checking bytes before the body + bytes in the body > then the request
     if ((size_t)(bodyStart - request) + (size_t)contentLength > requestLength) {
         return -1;
     }
@@ -480,15 +476,12 @@ static int getPayload(const char *request, size_t requestLength, const char **bo
  * @param request        Destination buffer for the raw request.
  * @param requestLength  Capacity of the request buffer.
  *
- * @return Number of bytes read, 0 if the client disconnects, or -2 if the
- *         request headers are too large.
+ * @return Number of bytes read, 0 if the client disconnects, -1 if reciving fails, -2 if the request headers are too large, if the complete request is greater than the buffer
  */
-// *** imma be honest, I do not remember what this stuff does
 static int readRequest(int fd, char *request, size_t requestLength) {
     size_t lookedAt = 0; // total
     size_t headerLength = 0;
     long contentLength = 0;
-    char *headerEnd;
 
     // while there's still something to look at
     while (lookedAt + 1 < requestLength) {
@@ -504,11 +497,11 @@ static int readRequest(int fd, char *request, size_t requestLength) {
             return -1;
         }
 
-        // *** I'm not sure this is needed
+        // n == 0 means that the client closed the connection. A negative value means that recv failed.
         if (n <= 0) return (int)n;
         lookedAt += (size_t)n;
         request[lookedAt] = '\0';
-        headerEnd = strstr(request, "\r\n\r\n");
+        char *headerEnd = strstr(request, "\r\n\r\n");
         if (headerEnd != NULL) {
             headerLength = (size_t)(headerEnd - request) + 4;
             break;
@@ -553,13 +546,10 @@ static int readRequest(int fd, char *request, size_t requestLength) {
  * Returns a file from the directory to client. Built for admin panel and custom error pages
  *
  * @param fd          Connected client socket.
- * @param request     Raw HTTP request.
  * @param connection  Value for the HTTP Connection header.
  * @param path        The path of the file.
  */
-// *** I'm not sure
-static int returnFile(int fd, const char *connection, char *path) {
-    FILE *file;
+static int returnFile(int fd, const char *connection, const char *path) {
     struct stat fileInfo;
     char buf[BUFFERSIZE];
     size_t bytesRead;
@@ -567,7 +557,7 @@ static int returnFile(int fd, const char *connection, char *path) {
         return 1;
     }
 
-    file = fopen(path, "rb");
+    FILE *file = fopen(path, "rb");
     // obligatory error check
     if (file == NULL) {
         return 1;
@@ -594,7 +584,7 @@ static int returnFile(int fd, const char *connection, char *path) {
  * @param expiration How long the client is banned
  * @return 0 on success, 1 on error
  */
-static int addToBlacklist(char *clientIP, char *reason, time_t expiration) {
+static int addToBlacklist(const char *clientIP, const char *reason, time_t expiration) {
     // lock since we're writing to a file
     pthread_mutex_lock(&blacklistMutex);
 
@@ -632,7 +622,7 @@ static int isBlacklisted(const char *clientIP) {
     char reason[256];
     long expiration;
 
-    // *** not sure if this needs to be locked either
+    // Lock so that you don't read and write at the same time
     pthread_mutex_lock(&blacklistMutex);
     FILE *file = fopen("blacklist.csv", "r");
 
@@ -704,10 +694,10 @@ static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCoun
         return -1;
     }
 
-    // lock. for some reason ***
+    // clients is used by all client threads so it needs to be locked so that client records can be written or updated.
     pthread_mutex_lock(&clientsMutex);
 
-    client = getClient(clientIP); // grab the client's information givent their IP address
+    client = getClient(clientIP); // grab the client's information given their IP address
 
     // obligatory error check
     if (client == NULL) {
@@ -749,7 +739,7 @@ static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCoun
         shouldBlacklist = 1;
     }
 
-    // set the values *** I do not remember why I did this twice
+    // store the results
     if (rapidCountOut != NULL) {
         *rapidCountOut = rapidCount;
     }
@@ -792,7 +782,7 @@ static char* verdictReason(int verdict) {
 }
 
 /**
- * Logs an event(access to a special endpoint)
+ * Logs an event(request or dection result)
  * @param ip ip address of the requesting client
  * @param method method of the request
  * @param path requested path
@@ -801,7 +791,6 @@ static char* verdictReason(int verdict) {
  */
 static int logEvent(const char *ip, const char *method, const char *path, const int flagged, const char *reason) {
     pthread_mutex_lock(&logMutex); // need to lock so that multiple threads try to write to log.csv at the same time
-    FILE *logFile;
     time_t now;
     struct tm timeInfo;
     char timestamp[64];
@@ -809,13 +798,15 @@ static int logEvent(const char *ip, const char *method, const char *path, const 
     now = time(NULL);
     localtime_r(&now, &timeInfo);
 
+    // format the timestamp
     strftime(timestamp,
              sizeof(timestamp),
              "%Y-%m-%d %H:%M:%S",
              &timeInfo);
 
-    logFile = fopen("log.csv", "a");
+    FILE *logFile = fopen("log.csv", "a");
 
+    // obligatory error check
     if (logFile == NULL) {
         pthread_mutex_unlock(&logMutex);
         perror("fopen log.csv");
@@ -824,8 +815,6 @@ static int logEvent(const char *ip, const char *method, const char *path, const 
     //Switching formatting to csv for ease of parsing later.
     //timestamp, date, ip, method, path, flagged, reason
     fprintf(logFile, "%ld,%s,%s,%s,%s,%d,%s\n", now,timestamp, ip, method, path, flagged, reason);
-    
-    //fprintf(logFile, "[%s] IP=%s Method=%s Path=%s Reason=%s\n", timestamp, ip, method, path, reason);
 
     fclose(logFile);
 
@@ -842,28 +831,57 @@ static int isText(const char *request) {
     return strcasestr(request, "Content-Type: text/") != NULL || strcasestr(request, "Content-Type: application/json") != NULL;
 }
 
+/*
+ * Structure for an api response from pangram
+ * data =  allocated bytes for dynamic buffer used by libcurl
+ * size = how many bytes have been collected
+ */
 struct api_response {
     char *data;
     size_t size;
 };
 
+/**
+ * Adds the response data received from Pangram to the buffer.
+ *
+ * @param contents  the response from Pangram.
+ * @param size      size of each item in the response.
+ * @param count     how many items were received.
+ * @param userData  pointer to the api_response struct.
+ *
+ * @return the number of bytes added to the buffer, or 0 a failure.
+ */
 static size_t writeApiResponse(void *contents, size_t size, size_t count, void *userData) {
+    // calculate the total number of bytes received in this callback
     size_t received = size * count;
+
+    // userData points to the response buffer being built
     struct api_response *response = userData;
 
+    /*
+     * Increase the response buffer so it can hold the new data and the
+     * null terminator needed to use it as a C string.
+     */
     char *newData = realloc(response->data, response->size + received + 1);
 
+    // obligatory error check
     if (newData == NULL) {
         return 0;
     }
 
+    // update the response pointer with the resized buffer
     response->data = newData;
 
+    // use memcpy to add the new response data by adding it to the end of the last request
     memcpy(response->data + response->size, contents, received);
 
+    // update the number of bytes stored
     response->size += received;
+
+    // add a null terminator so the response can be treated as a string
     response->data[response->size] = '\0';
 
+    // return the number of bytes that were handled
     return received;
 }
 
@@ -1111,20 +1129,21 @@ static int checkTextWithPangram(const char *text, size_t textLength, char *resul
  * Processes one HTTP request and sends the appropriate response.
  *
  * This function parses the request line, verifies that the method is GET,
- * safely resolves the requested file path, opens the file, sends the HTTP
+ * validates the request path, opens the file, sends the HTTP
  * headers, and streams the file contents to the client.
  *
  * @param fd          Connected client socket.
  * @param request     Raw HTTP request.
  * @param connection  Value for the HTTP Connection header.
  */
-static void serveRequest(int fd, const char *request, size_t requestLength, const char *connection, char* clientIP) {
+static void serveRequest(int fd, const char *request, size_t requestLength, const char *connection, const char* clientIP) {
     char buf[BUFFERSIZE];
     char method[16];
     char version[16];
     char path[1024];
     char fullPath[8192];
     int verdict;
+
     // Parse the method, URL path, and HTTP version from the request line.
     int fields = sscanf(request, "%15s %1023s %15s", method, path, version);
     if (fields != 3) {
@@ -1132,6 +1151,7 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
         return;
     }
 
+    // only supports these methods
     if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0 && strcmp(method, "POST") != 0 && strcmp(method, "PUT") != 0 &&
     strcmp(method, "PATCH") != 0 && strcmp(method, "DELETE") != 0 && strcmp(method, "OPTIONS") != 0) {
         buildResponse(fd, 405, 0, "text/plain", "close");
@@ -1145,16 +1165,16 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
     * It exceeds fullPath.
     */
 
-   if (path[0] != '/' || snprintf(fullPath, sizeof(fullPath),
-   "%s%s", webroot, path) >= sizeof(fullPath)) {
-       buildResponse(fd, 404, 0, "text/plain", connection);
-       return;
+    const int fullPathLength = snprintf(fullPath, sizeof(fullPath), "%s%s", webroot, path);
+
+    if (path[0] != '/' || fullPathLength < 0 || (size_t)fullPathLength >= sizeof(fullPath)) {
+        buildResponse(fd, 404, 0, "text/plain", connection);
+        return;
     }
 
+    int fileResult;
     //Determine if requesting the admin panel. I was gonna use a switch case but C switch and strings are not friends.
     if (strcmp(path, "/reverse_proxy/admin") == 0) { // TODO: Maybe add authentication
-        //char adminPath[PATH_MAX];g
-        //snprintf(adminPath, sizeof(adminPath), "%s/admin.html", webroot);
 
         if (returnFile(fd, connection, "admin.html") == 0)
         { // This is correct because it's on the side of the reverse proxy, not the end server.
@@ -1164,21 +1184,29 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
         buildResponse(fd, 500, 0, "text/plain", "close");
         return;
     } else if (strcmp(path, "/reverse_proxy/get_data") == 0) { //Get data to populate admin webpage
-        if (returnFile(fd, connection, "log.csv") == 0) { //Placeholder
+        pthread_mutex_lock(&logMutex);
+        fileResult = returnFile(fd, connection, "log.csv");
+        pthread_mutex_unlock(&logMutex);
+        if (fileResult == 0) {
             return;
         }
-
         buildResponse(fd, 500, 0, "text/plain", "close");
         return;
     } else if (strcmp(path, "/reverse_proxy/get_blacklist") == 0) { //Get data to populate admin webpage
-        if (returnFile(fd, connection, "blacklist.csv") == 0) { //Placeholder
+        pthread_mutex_lock(&blacklistMutex);
+        fileResult = returnFile(fd, connection, "blacklist.csv");
+        pthread_mutex_unlock(&blacklistMutex);
+        if (fileResult == 0) {
             return;
         }
 
         buildResponse(fd, 500, 0, "text/plain", "close");
         return;
     } else if (strcmp(path, "/reverse_proxy/get_special_endpoints") == 0) { //Get data to populate admin webpage
-        if (returnFile(fd, connection, "specialEndpoints.csv") == 0) { //Placeholder
+        pthread_mutex_lock(&specialEndpointMutex);
+        fileResult = returnFile(fd, connection, "specialEndpoints.csv");
+        pthread_mutex_unlock(&specialEndpointMutex);
+        if (fileResult == 0) { //Placeholder
             return;
         }
 
@@ -1253,9 +1281,10 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
     //https://stackoverflow.com/questions/11208299/how-to-make-an-http-get-request-in-c-without-libcurl
 
     struct sockaddr_in addr;
-    int fwsock;
 
-    fwsock = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&addr, 0, sizeof(addr)); // clear the address before using
+
+    int fwsock = socket(AF_INET, SOCK_STREAM, 0);
     if (fwsock < 0) {
         buildResponse(fd, 500, 0, "text/plain", "close");
         return;
@@ -1264,7 +1293,12 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
     addr.sin_family = AF_INET;
     addr.sin_port = htons(8080);
 
-    inet_pton(AF_INET, FORWARD, &addr.sin_addr);
+
+    if (inet_pton(AF_INET, FORWARD, &addr.sin_addr) != 1) {
+        close(fwsock);
+        buildResponse(fd, 500, 0, "text/plain", "close");
+        return;
+    }
 
     if (connect(fwsock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(fwsock);
@@ -1282,15 +1316,12 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
     int n;
 
     while ((n = read(fwsock, buf, BUFFERSIZE)) > 0) {
-        if (sendall(fd, buf, n) < 0)
-
-        break;
+        if (sendall(fd, buf, n) < 0) {
+            break;
+        }
     }
 
-    //Must send after for exact content size.
-    // if we do the above, then we don't need this
-   // buildResponse(fd, 200, n, "text/html", connection); //specific minetype can be adjusted later, for now assuming most is gonna be html
-    close(fwsock);
+   close(fwsock);
 }
 
 /**
@@ -1321,15 +1352,11 @@ static int closeRequest(const char *request) {
 static int getIPAddr(const struct sockaddr_storage *address, char *output, size_t outputSize) {
     void *addressData;
 
-    if (address->ss_family == AF_INET) { // what kind of address is this
-        struct sockaddr_in *ipv4;
-
-        ipv4 = (struct sockaddr_in *)address;
+    if (address->ss_family == AF_INET) {
+        struct sockaddr_in *ipv4 = (struct sockaddr_in *) address; // what kind of address is it
         addressData = &ipv4->sin_addr; // sin_addr = IPv4 address
-    } else if (address->ss_family == AF_INET6) { // what kind of address is it
-        struct sockaddr_in6 *ipv6;
-
-        ipv6 = (struct sockaddr_in6 *)address;
+    } else if (address->ss_family == AF_INET6) {
+        struct sockaddr_in6 *ipv6 = (struct sockaddr_in6 *) address; // what kind of address is it
         addressData = &ipv6->sin6_addr; // sin6_addr = IPv6 address
     } else {
         return -1;
@@ -1359,7 +1386,7 @@ static void *connectThread(void *raw_args)
     struct connection_args *args = raw_args;
     int clientFd = args->fd;
     int persistent = args->persistent;
-    char clientIP[INET6_ADDRSTRLEN]; // minimun buffer needed for a IPv6
+    char clientIP[INET6_ADDRSTRLEN]; // minimum buffer needed for a IPv6
     char request[MAX_REQUEST];
     struct timeval timeout = { TIMEOUT, 0 };
 
@@ -1420,9 +1447,8 @@ static int makeListener(void)
 {
     struct addrinfo hints;
     struct addrinfo *results = NULL;
-    struct addrinfo *rp;
     int fd = -1;
-    int yes = 1;
+    const int yes = 1;
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -1432,7 +1458,7 @@ static int makeListener(void)
     if (getaddrinfo(HOST, PORT, &hints, &results) != 0)
         return -1;
 
-    for (rp = results; rp != NULL; rp = rp->ai_next) {
+    for (struct addrinfo *rp = results; rp != NULL; rp = rp->ai_next) {
         // Create the listening socket.
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0)
@@ -1454,15 +1480,22 @@ static int makeListener(void)
 }
 
 int main(int argc, char **argv) {
+    // initialize libcurl
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
+        fprintf(stderr, "Could not initialize libcurl\n");
+        return EXIT_FAILURE;
+    }
+
     // Get the mode from the command-line argument
     const char *mode = argc > 1 ? argv[1] :
             "persistent";
-    int persistent = strcmp(mode, "persistent") == 0;
-    int single_threaded = strcmp(mode, "single-threaded") == 0;
-    int listener;
+    const int persistent = strcmp(mode, "persistent") == 0;
+    const int single_threaded = strcmp(mode, "single-threaded") == 0;
+
 
     if (!persistent && !single_threaded && strcmp(mode, "non-persistent") != 0)
     {
+        curl_global_cleanup();
         return EXIT_FAILURE;
     }
 
@@ -1471,13 +1504,15 @@ int main(int argc, char **argv) {
 
     if (realpath(rootArgument, webroot) == NULL) {
         perror("invalid web root");
+        curl_global_cleanup();
         return EXIT_FAILURE;
     }
 
     signal(SIGPIPE, SIG_IGN);
-    listener = makeListener();
+    const int listener = makeListener();
     if (listener < 0) {
-        perror("could not create listener");
+        perror("Could not create listener");
+        curl_global_cleanup();
         return EXIT_FAILURE;
     }
 
@@ -1485,11 +1520,10 @@ int main(int argc, char **argv) {
     printf("Redirecting traffic to http://%s:%s\n", FORWARD, FORWARD_PORT);
 
     for (;;) {
-        struct connection_args *args;
         pthread_t thread;
         socklen_t length;
 
-        args = calloc(1, sizeof(*args));
+        struct connection_args *args = calloc(1, sizeof(*args));
         if (args == NULL)
             continue;
 
@@ -1516,5 +1550,6 @@ int main(int argc, char **argv) {
     }
 
     close(listener);
+    curl_global_cleanup();
     return EXIT_FAILURE;
 }
