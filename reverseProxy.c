@@ -13,7 +13,7 @@ go back to blocking on accept
 */
 
 #define _GNU_SOURCE
-#define _POSIX_C_SOURCE 200809L // suggested these two and I'm not sure why
+#define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
 #include <errno.h>
@@ -26,14 +26,11 @@ go back to blocking on accept
 #include <signal.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include <stddef.h>
 #include <limits.h>
 #include <pthread.h>
 #include <sys/time.h>
 #include <ctype.h>
-#include <limits.h>
 #include <time.h>
-#include <stdbool.h>
 #include <curl/curl.h>
 #include <json-c/json.h>
 
@@ -47,7 +44,7 @@ go back to blocking on accept
 #define MAX_HISTORY 1024
 #define ACCESS_WINDOW 10 // 10 seconds for now for testing. will change later to probably 1 hour
 #define MAX_ACCESS_THRESHOLD 10 // just say that 10 accesses in 10 seconds is reportable, can change later
-#define MAX_VIOLATIONS 10 // 10 counts of rapid acesses gets you banned
+#define MAX_VIOLATIONS 10 // 10 counts of rapid acess gets you banned
 
 // Default directory containing files served by the origin server.
 #define ROOT "./www"
@@ -87,22 +84,40 @@ static pthread_mutex_t contentEndpointMutex = PTHREAD_MUTEX_INITIALIZER;
  * address = Client's network address.
  * persistent = Whether the connection may handle multiple requests.
  */
-struct connection_args { // instead of the dict
+struct connection_args {
     int fd;
     struct sockaddr_storage address;
     int persistent;
 };
 
-struct get_event {
+/*
+ * Structure to keep track of an individual event.
+ *
+ * timestamp = when the event occurred
+ * path = the path the client is trying to access
+ * sequence = the sequence of accesses so that the counter doesn't try to count previous counts
+ */
+struct event {
     time_t timestamp;
-    char path[1024]; // only the path so we don't have to worry about any memory from pointing to the request
-    int sequence; // keep track of the sequence so that the counter doesn't try to count previous counts
+    char path[1024];
+    int sequence;
 };
 
-struct client_info { // per client, has the client's IP address, the event history, and how many counts of access
-    int used; // used for the clients array: 0 for empty, 1 for has a client
+/*
+ * Structure to keep track of a client's information. Is per client.
+ *
+ * used = used for the clients array: 0 for empty, 1 for has a client
+ * ip = the client's IP address
+ * history = list of a client's requests
+ * history_size = the size of the history list
+ * violations = how many violations a client has
+ * last_special =  a client's last access to a special endpoint
+ * next_sequence = I do not remember why we need this tbh ***
+ */
+struct client_info {
+    int used;
     char ip[INET6_ADDRSTRLEN];
-    struct get_event history[MAX_HISTORY]; // client's requests
+    struct event history[MAX_HISTORY];
     size_t history_size;
 
     int violations;
@@ -110,7 +125,10 @@ struct client_info { // per client, has the client's IP address, the event histo
     int next_sequence;
 };
 
-static struct client_info clients[MAX_CLIENTS]; // list of clients
+/*
+ * List of clients *** does this need to be a struct?
+ */
+static struct client_info clients[MAX_CLIENTS];
 
 /**
  * Looks through the list of clients to see if the client we're looking at is already in the list and if not, adds them
@@ -162,16 +180,17 @@ static struct client_info *getClient(const char *ip) {
  */
 static int isSpecialEndpoint(const char *path) {
     char line[512];
-
+    // I actually don't think we need a lock here since it's just reading  ***
     pthread_mutex_lock(&specialEndpointMutex);
     FILE *file = fopen("specialEndpoints.csv", "r");
 
+    // obligatory error check
     if (file == NULL) {
         pthread_mutex_unlock(&specialEndpointMutex);
         return 0;
     }
 
-
+    // go through the special endpoint file line by line to see if the client's path is one of the special endpoints
     while (fgets(line, sizeof(line), file) != NULL) {
         char ln[256];
         if (sscanf(line, "%255[^,]", ln) == 1) {
@@ -200,11 +219,13 @@ static int isSpecialEndpoint(const char *path) {
  * @param endpoint The endpoint to add
  */
 static int addSpecialEndpoint(char *endpoint) {
+    // lock the file since more than one thread can write to the file
     pthread_mutex_lock(&specialEndpointMutex);
 
     // "a" for append to write at the end of the file
     FILE *file = fopen("specialEndpoints.csv", "a");
 
+    // obligatory error check
     if (file == NULL) {
         pthread_mutex_unlock(&specialEndpointMutex);
         perror("error opening specialEndpoints.csv");
@@ -220,79 +241,6 @@ static int addSpecialEndpoint(char *endpoint) {
 
     fclose(file);
     pthread_mutex_unlock(&specialEndpointMutex);
-
-    return 0;
-}
-
-/**
- * Adds an endpoint to the list of endpoints whose content is scanned for AI-generation.
- * @param endpoint The endpoint to add
- * @param index The index in input that is scanned
- */
-static int addContentEndpoint(char *endpoint, char *index) {
-    pthread_mutex_lock(&contentEndpointMutex);
-
-    // "a" for append to write at the end of the file
-    FILE *file = fopen("contentEndpoints.csv", "a");
-
-    if (file == NULL) {
-        pthread_mutex_unlock(&contentEndpointMutex);
-        perror("error opening contentEndpoints.csv");
-        return 1;
-    }
-
-    // add a client with IP address, reason, expiration time(0 is permanent)
-    if (fprintf(file, "%s,%s\n", endpoint, index) < 0) {
-        fclose(file);
-        pthread_mutex_unlock(&contentEndpointMutex);
-        return 1;
-    }
-
-    fclose(file);
-    pthread_mutex_unlock(&contentEndpointMutex);
-
-    return 0;
-}
-
-/**
- * Looks at the path of the request to see if it contains a specified endpoint
- * @param path path to look at and see if it contains any of the special endpoints
- * @return 1 for contains a special endpoint and 0 for does not contain the special endpoint
- */
-static int scanForAI(const char *path, const char *request) {
-    char line[512];
-
-    pthread_mutex_lock(&contentEndpointMutex);
-    FILE *file = fopen("contentEndpoints.csv", "r");
-
-    if (file == NULL) {
-        pthread_mutex_unlock(&contentEndpointMutex);
-        perror("error opening contentEndpoints.csv");
-        return 0;
-    }
-
-
-    while (fgets(line, sizeof(line), file) != NULL) {
-        char ln[256];
-        char content[256];
-        if (sscanf(line, "%255[^,],%255[^,]", ln,content) == 2) {
-            content[strlen(content) - 1] =  '\0';
-            
-            if (strcmp(path, ln) == 0)
-            { // if the line is equal to the path
-
-                //Scanning request for matching content index
-
-
-                            fclose(file);
-                            pthread_mutex_unlock(&contentEndpointMutex);
-                            return 1;
-            }
-        }
-    }
-
-    fclose(file);
-    pthread_mutex_unlock(&contentEndpointMutex);
 
     return 0;
 }
@@ -451,27 +399,29 @@ static int buildResponse(int fd, int status, size_t contentLength, const char *c
 static long getContentLength(const char *request) {
     char *end;
 
+    // point to right before it says "Content-Length" in the packet as a starting point
     const char *header = strcasestr(request, "Content-Length:");
 
+    // obligatory error check
     if (header == NULL) {
         return 0;
     }
 
+    // start getting the content-length by going to the position of the header and pass the content-length header with the strlen method
     const char *value = header + strlen("Content-Length:");
 
+    // if the char we're looking at is not null or a space, count it as part of the length
     while (*value != '\0' && isspace((unsigned char)*value)) {
         value++;
     }
 
-    errno = 0;
+    // since value was a string, we need to convert to a long to compare with end that we never initialized??? ***
     long length = strtol(value, &end, 10);
 
-    if (value == end ||
-        errno == ERANGE ||
-        length < 0 ||
-        length > MAX_BODY) {
+    // error check, the length shouldn't be less than 0, greater than the entire packet, or at the end(that's not how packets work)
+    if (value == end || errno == ERANGE || length < 0 || length > MAX_BODY) {
         return -1;
-        }
+    }
 
     return length;
 }
@@ -489,11 +439,8 @@ static long getContentLength(const char *request) {
  * @return 0 on success, -1 on any sort of error
  */
 static int getPayload(const char *request, size_t requestLength, const char **body, size_t *bodyLength) {
-    const char *bodyStart;
-    long contentLength;
-
     // HTTP headers have a blank line followed by \r\n\r\n so then strstr points to the beginning of the sequence
-    bodyStart = strstr(request, "\r\n\r\n");
+    const char *bodyStart = strstr(request, "\r\n\r\n");
 
     // error check(no \r\n\r\n)
     if (bodyStart == NULL) {
@@ -502,7 +449,7 @@ static int getPayload(const char *request, size_t requestLength, const char **bo
 
     bodyStart += 4; // move past \r\n\r\n
 
-    contentLength = getContentLength(request);
+    long contentLength = getContentLength(request);
 
     // if getContentLength is <0, something happened and we shouldn't continue
     if (contentLength < 0) {
@@ -536,15 +483,20 @@ static int getPayload(const char *request, size_t requestLength, const char **bo
  * @return Number of bytes read, 0 if the client disconnects, or -2 if the
  *         request headers are too large.
  */
+// *** imma be honest, I do not remember what this stuff does
 static int readRequest(int fd, char *request, size_t requestLength) {
     size_t lookedAt = 0; // total
     size_t headerLength = 0;
     long contentLength = 0;
     char *headerEnd;
 
+    // while there's still something to look at
     while (lookedAt + 1 < requestLength) {
         // https://man7.org/linux/man-pages/man2/recv.2.html
+        // recv returns the size of the message on successful completion
         ssize_t n = recv(fd, request + lookedAt, requestLength - lookedAt - 1, 0);
+
+        // obligatory error check
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -552,8 +504,8 @@ static int readRequest(int fd, char *request, size_t requestLength) {
             return -1;
         }
 
+        // *** I'm not sure this is needed
         if (n <= 0) return (int)n;
-
         lookedAt += (size_t)n;
         request[lookedAt] = '\0';
         headerEnd = strstr(request, "\r\n\r\n");
@@ -597,26 +549,6 @@ static int readRequest(int fd, char *request, size_t requestLength) {
     return (int)lookedAt;
 }
 
-
-// https://safeguard.sh/resources/blog/path-traversal-prevention-in-c-with-pathgetfullpath
-// https://man7.org/linux/man-pages/man3/realpath.3.html
-/**
- * Checks whether a canonical file path remains inside the web root.
- *
- * realpath() resolves ".." components and symbolic links before this
- * function is called. Comparing the canonical paths prevents a client from
- * accessing files outside the configured web directory.
- *
- * @param path Canonical path of the requested file.
- *
- * @return Nonzero if the path is inside the web root; otherwise zero.
- */
-static int pathCheck(const char *path) {
-    size_t len = strlen(webroot);
-    return strcmp(path, webroot) == 0 || (strncmp(path, webroot, len) == 0 && path[len] == '/');
-}
-
-
 /**
  * Returns a file from the directory to client. Built for admin panel and custom error pages
  *
@@ -625,7 +557,7 @@ static int pathCheck(const char *path) {
  * @param connection  Value for the HTTP Connection header.
  * @param path        The path of the file.
  */
-// const char *request
+// *** I'm not sure
 static int returnFile(int fd, const char *connection, char *path) {
     FILE *file;
     struct stat fileInfo;
@@ -636,6 +568,7 @@ static int returnFile(int fd, const char *connection, char *path) {
     }
 
     file = fopen(path, "rb");
+    // obligatory error check
     if (file == NULL) {
         return 1;
     }
@@ -662,11 +595,13 @@ static int returnFile(int fd, const char *connection, char *path) {
  * @return 0 on success, 1 on error
  */
 static int addToBlacklist(char *clientIP, char *reason, time_t expiration) {
+    // lock since we're writing to a file
     pthread_mutex_lock(&blacklistMutex);
 
     // "a" for append to write at the end of the file
     FILE *file = fopen("blacklist.csv", "a");
 
+    // obligatory error check
     if (file == NULL) {
         pthread_mutex_unlock(&blacklistMutex);
         perror("error opening blacklist.csv");
@@ -697,10 +632,11 @@ static int isBlacklisted(const char *clientIP) {
     char reason[256];
     long expiration;
 
+    // *** not sure if this needs to be locked either
     pthread_mutex_lock(&blacklistMutex);
-    // should be r instead of w+ because w+ erases the content first
     FILE *file = fopen("blacklist.csv", "r");
 
+    // obligatory error check
     if (file == NULL) {
         pthread_mutex_unlock(&blacklistMutex);
         return 0;
@@ -734,17 +670,7 @@ static int isBlacklisted(const char *clientIP) {
  * @param connection  Value for the HTTP Connection header.
  * @param path        The path of the client's request.
  */
-// static void scanTraffic(int fd, const char *request, const char *connection, char *path) {
-
 static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCountOut, int *violationCountOut, int *newViolationOut) {
-//static int scanTraffic(char* clientIP, char* path, char* method, const char* request, size_t* rapidCountOut, int* violationCountOut, int* newViolationOut) {
-    //int verdict = 0;
-
-    //Check path
-    
-
-    //Check ip
-
     time_t now = time(NULL);
     struct client_info *client;
     int specialSequence = 0;
@@ -754,6 +680,7 @@ static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCoun
     int shouldBlacklist = 0;
     int blacklistResult;
 
+    // reset values
     if (rapidCountOut != NULL) {
         *rapidCountOut = 0;
     }
@@ -768,19 +695,21 @@ static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCoun
 
     blacklistResult = isBlacklisted(clientIP);
 
-    // moved up here so that it doesn't do unnecessary work if the client is blacklisted
     if (blacklistResult == 1) {
         return 1;
     }
 
+    // if something went wrong in the blacklist check, then we shouldn't continue
     if (blacklistResult < 0) {
         return -1;
     }
 
+    // lock. for some reason ***
     pthread_mutex_lock(&clientsMutex);
 
-    client = getClient(clientIP);
+    client = getClient(clientIP); // grab the client's information givent their IP address
 
+    // obligatory error check
     if (client == NULL) {
         pthread_mutex_unlock(&clientsMutex);
         return -1;
@@ -805,19 +734,22 @@ static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCoun
 
     rapidCount = countRapidAccess(client, now, &specialSequence);
 
+    // add a new violation
     if (rapidCount >= MAX_ACCESS_THRESHOLD && specialSequence != 0 && specialSequence != client->last_special) {
         client->violations++;
         client->last_special = specialSequence;
         newViolation = 1;
     }
 
+    // get the client's violations
     violationCount = client->violations;
 
-    if (newViolation &&
-        violationCount >= MAX_VIOLATIONS) {
+    // check if the client's violations meet the threshold
+    if (newViolation && violationCount >= MAX_VIOLATIONS) {
         shouldBlacklist = 1;
-        }
+    }
 
+    // set the values *** I do not remember why I did this twice
     if (rapidCountOut != NULL) {
         *rapidCountOut = rapidCount;
     }
@@ -832,12 +764,13 @@ static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCoun
 
     pthread_mutex_unlock(&clientsMutex);
 
+    // if the violations threshold was met, add to the blacklist
     if (shouldBlacklist) {
         if (addToBlacklist(clientIP, "10 rapid-access violations", 0) != 0) {
             return -1;
         }
 
-        return 2;
+        return 2; // 2 is a blacklisted client
     }
 
     return 0; //allowed!
@@ -848,7 +781,6 @@ static int scanTraffic(const char *clientIP, const char *path, size_t *rapidCoun
  * @param verdict integer verdict
  * @return A message
  */
-
 static char* verdictReason(int verdict) {
     switch(verdict) {
         case 0: return "none";
@@ -1192,10 +1124,6 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
     char version[16];
     char path[1024];
     char fullPath[8192];
-    //FILE *file;
-    //size_t bytesRead;
-    struct stat fileInfo;
-    //char canonPath[PATH_MAX];
     int verdict;
     // Parse the method, URL path, and HTTP version from the request line.
     int fields = sscanf(request, "%15s %1023s %15s", method, path, version);
@@ -1297,14 +1225,6 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
         return;
     }
 
-    /*
-    //Traffic validated, make forwarded request and buffer back
-    //Browser just requests this repeatedly, best not to log
-    if (!newViolation && verdict == 0 && strcmp(path, "/favicon.ico") != 0) {
-        logEvent(clientIP, method, path, 0, "none");
-    }
-    */
-
     // these request types almost always have a body(delete only sometimes)
     if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 || strcmp(method, "PATCH") == 0 || strcmp(method, "DELETE") == 0) && isText(request)) {
         const char *payload;
@@ -1329,10 +1249,6 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
         }
     }
 
-    // prob need to delete
-    //char redirectUrl[8192], redirectRequest[8192];
-    //sprintf(redirectUrl, "%s%s", "https://example.com", path);
-
     //make forwarded request, write to file
     //https://stackoverflow.com/questions/11208299/how-to-make-an-http-get-request-in-c-without-libcurl
 
@@ -1356,24 +1272,6 @@ static void serveRequest(int fd, const char *request, size_t requestLength, cons
         return;
     }
 
-    /*
-    // form request
-    int reqlen = snprintf(redirectRequest, 1024, "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n", path, FORWARD, FORWARD_PORT);
-    // write request
-
-    ssize_t nbytes_total, nbytes_last;
-    nbytes_total = 0;
-    while (nbytes_total < reqlen)
-    {
-        nbytes_last = write(fwsock, redirectRequest + nbytes_total, reqlen - nbytes_total);
-        if (nbytes_last < -1) {
-            perror("write");
-            //return;
-        }
-        nbytes_total += nbytes_last;
-    }
-    */
-    // I'm pretty sure you just need to do this
     if (sendall(fwsock, request, requestLength) < 0) {
         close(fwsock);
         buildResponse(fd, 502, 0, "text/plain", "close");
@@ -1555,21 +1453,20 @@ static int makeListener(void)
     return fd;
 }
 
-int main(int argc, char **argv)
-{
+int main(int argc, char **argv) {
     // Get the mode from the command-line argument
     const char *mode = argc > 1 ? argv[1] :
             "persistent";
-            int persistent = strcmp(mode, "persistent") == 0;
-            int single_threaded = strcmp(mode, "single-threaded") == 0;
-            int listener;
+    int persistent = strcmp(mode, "persistent") == 0;
+    int single_threaded = strcmp(mode, "single-threaded") == 0;
+    int listener;
 
-            if (!persistent && !single_threaded && strcmp(mode, "non-persistent") != 0)
-            {
-                return EXIT_FAILURE;
-            }
+    if (!persistent && !single_threaded && strcmp(mode, "non-persistent") != 0)
+    {
+        return EXIT_FAILURE;
+    }
 
-    // Resolve the web root to give pathCheck() a directory to compare with files.
+    // Resolve the web root
     const char *rootArgument = argc > 2 ? argv[2] : ROOT;
 
     if (realpath(rootArgument, webroot) == NULL) {
